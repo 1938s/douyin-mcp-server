@@ -29,9 +29,12 @@ import json
 import argparse
 import tempfile
 import shutil
+import socket
+import ipaddress
 from pathlib import Path
 from typing import Optional
 from datetime import datetime
+from urllib.parse import urljoin, urlparse
 
 
 def check_dependencies():
@@ -65,6 +68,79 @@ HEADERS = {
 # 硅基流动 API 配置
 DEFAULT_API_BASE_URL = "https://api.siliconflow.cn/v1/audio/transcriptions"
 DEFAULT_MODEL = "FunAudioLLM/SenseVoiceSmall"
+REQUEST_TIMEOUT = (10, 60)
+TRANSCRIPTION_TIMEOUT = (10, 300)
+MAX_REDIRECTS = 5
+DEFAULT_MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024
+ALLOWED_DOUYIN_HOST_SUFFIXES = ("douyin.com", "iesdouyin.com")
+PROXY_FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _host_matches(host: str, suffixes: tuple[str, ...]) -> bool:
+    return any(host == suffix or host.endswith(f".{suffix}") for suffix in suffixes)
+
+
+def _validate_public_https_url(url: str, allowed_suffixes: Optional[tuple[str, ...]] = None) -> str:
+    """Validate an outbound URL before a request is issued."""
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError("仅允许有效的 HTTPS 链接")
+    if parsed.username or parsed.password:
+        raise ValueError("链接中不允许包含用户名或密码")
+
+    host = parsed.hostname.rstrip(".").lower()
+    if allowed_suffixes and not _host_matches(host, allowed_suffixes):
+        raise ValueError(f"仅支持抖音官方分享链接，拒绝域名: {host}")
+
+    try:
+        literal_ip = ipaddress.ip_address(host)
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None and not literal_ip.is_global:
+        raise ValueError(f"拒绝访问非公网地址: {literal_ip}")
+
+    try:
+        addresses = {item[4][0] for item in socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)}
+    except socket.gaierror as exc:
+        raise ValueError(f"无法解析链接域名: {host}") from exc
+
+    if not addresses:
+        raise ValueError(f"无法解析链接域名: {host}")
+    for address in addresses:
+        ip = ipaddress.ip_address(address)
+        if ip.is_global:
+            continue
+        # Network proxy tools commonly map public hostnames into RFC 2544's
+        # benchmarking range. Permit that DNS-only representation, while
+        # still rejecting the same range when supplied as a literal IP.
+        if literal_ip is None and ip in PROXY_FAKE_IP_NETWORK:
+            continue
+        raise ValueError(f"拒绝访问非公网地址: {address}")
+    return url
+
+
+def _safe_get(url: str, *, stream: bool = False,
+              allowed_suffixes: Optional[tuple[str, ...]] = None):
+    """GET an HTTPS public URL while validating every redirect target."""
+    current = url
+    for _ in range(MAX_REDIRECTS + 1):
+        _validate_public_https_url(current, allowed_suffixes)
+        response = requests.get(
+            current,
+            headers=HEADERS,
+            stream=stream,
+            allow_redirects=False,
+            timeout=REQUEST_TIMEOUT,
+        )
+        if response.is_redirect or response.is_permanent_redirect:
+            location = response.headers.get("location")
+            response.close()
+            if not location:
+                raise ValueError("重定向响应缺少 Location")
+            current = urljoin(current, location)
+            continue
+        return response
+    raise ValueError(f"重定向次数超过上限 {MAX_REDIRECTS}")
 
 
 class DouyinProcessor:
@@ -88,20 +164,30 @@ class DouyinProcessor:
         if not urls:
             raise ValueError("未找到有效的分享链接")
 
-        share_url = urls[0]
-        share_response = requests.get(share_url, headers=HEADERS)
-        video_id = share_response.url.split("?")[0].strip("/").split("/")[-1]
+        share_url = urls[0].rstrip(".,;!?，。；！？")
+        share_response = _safe_get(share_url, allowed_suffixes=ALLOWED_DOUYIN_HOST_SUFFIXES)
+        try:
+            final_path = urlparse(share_response.url).path.rstrip("/")
+            video_id = final_path.split("/")[-1]
+        finally:
+            share_response.close()
+        if not re.fullmatch(r"\d{8,30}", video_id):
+            raise ValueError("无法从抖音分享链接解析有效的视频 ID")
         share_url = f'https://www.iesdouyin.com/share/video/{video_id}'
 
         # 获取视频页面内容
-        response = requests.get(share_url, headers=HEADERS)
-        response.raise_for_status()
+        response = _safe_get(share_url, allowed_suffixes=ALLOWED_DOUYIN_HOST_SUFFIXES)
+        try:
+            response.raise_for_status()
+            response_text = response.text
+        finally:
+            response.close()
 
         pattern = re.compile(
             pattern=r"window\._ROUTER_DATA\s*=\s*(.*?)</script>",
             flags=re.DOTALL,
         )
-        find_res = pattern.search(response.text)
+        find_res = pattern.search(response_text)
 
         if not find_res or not find_res.group(1):
             raise ValueError("从HTML中解析视频信息失败")
@@ -122,10 +208,11 @@ class DouyinProcessor:
 
         # 获取视频信息
         video_url = data["video"]["play_addr"]["url_list"][0].replace("playwm", "play")
+        _validate_public_https_url(video_url)
         desc = data.get("desc", "").strip() or f"douyin_{video_id}"
 
         # 替换文件名中的非法字符
-        desc = re.sub(r'[\\/:*?"<>|]', '_', desc)
+        desc = re.sub(r'[\\/:*?"<>|]', '_', desc)[:180]
 
         return {
             "url": video_url,
@@ -133,7 +220,9 @@ class DouyinProcessor:
             "video_id": video_id
         }
 
-    def download_video(self, video_info: dict, output_dir: Optional[Path] = None, show_progress: bool = True) -> Path:
+    def download_video(self, video_info: dict, output_dir: Optional[Path] = None,
+                       show_progress: bool = True,
+                       max_download_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES) -> Path:
         """下载视频"""
         if output_dir is None:
             output_dir = self.temp_dir
@@ -141,28 +230,50 @@ class DouyinProcessor:
             output_dir = Path(output_dir)
             output_dir.mkdir(parents=True, exist_ok=True)
 
-        filename = f"{video_info['video_id']}.mp4"
+        video_id = str(video_info['video_id'])
+        if not re.fullmatch(r"\d{8,30}", video_id):
+            raise ValueError("视频 ID 格式无效")
+        filename = f"{video_id}.mp4"
         filepath = output_dir / filename
+        partial_path = filepath.with_suffix(".mp4.part")
 
         if show_progress:
             print(f"正在下载视频: {video_info['title']}")
 
-        response = requests.get(video_info['url'], headers=HEADERS, stream=True)
-        response.raise_for_status()
+        if max_download_bytes <= 0:
+            raise ValueError("下载大小上限必须大于 0")
+        response = _safe_get(video_info['url'], stream=True)
+        try:
+            response.raise_for_status()
+            total_size = int(response.headers.get('content-length', 0))
+            if total_size > max_download_bytes:
+                raise ValueError(
+                    f"视频大小 {total_size / 1024 / 1024:.1f}MB 超过上限 "
+                    f"{max_download_bytes / 1024 / 1024:.1f}MB"
+                )
 
-        # 获取文件大小
-        total_size = int(response.headers.get('content-length', 0))
-
-        # 下载文件
-        downloaded = 0
-        with open(filepath, 'wb') as f:
-            for chunk in response.iter_content(chunk_size=8192):
-                if chunk:
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    if show_progress and total_size > 0:
-                        progress = downloaded / total_size * 100
-                        print(f"\r下载进度: {progress:.1f}%", end="", flush=True)
+            downloaded = 0
+            partial_path.unlink(missing_ok=True)
+            try:
+                with open(partial_path, 'wb') as f:
+                    for chunk in response.iter_content(chunk_size=1024 * 1024):
+                        if not chunk:
+                            continue
+                        downloaded += len(chunk)
+                        if downloaded > max_download_bytes:
+                            raise ValueError(
+                                f"下载内容超过上限 {max_download_bytes / 1024 / 1024:.1f}MB"
+                            )
+                        f.write(chunk)
+                        if show_progress and total_size > 0:
+                            progress = downloaded / total_size * 100
+                            print(f"\r下载进度: {progress:.1f}%", end="", flush=True)
+                partial_path.replace(filepath)
+            except Exception:
+                partial_path.unlink(missing_ok=True)
+                raise
+        finally:
+            response.close()
 
         if show_progress:
             print(f"\n视频下载完成: {filepath}")
@@ -258,7 +369,13 @@ class DouyinProcessor:
         }
 
         try:
-            response = requests.post(self.api_base_url, files=files, headers=headers)
+            _validate_public_https_url(self.api_base_url)
+            response = requests.post(
+                self.api_base_url,
+                files=files,
+                headers=headers,
+                timeout=TRANSCRIPTION_TIMEOUT,
+            )
             response.raise_for_status()
 
             result = response.json()
@@ -333,11 +450,16 @@ def get_video_info(share_link: str) -> dict:
     return processor.parse_share_url(share_link)
 
 
-def download_video(share_link: str, output_dir: str = ".") -> Path:
+def download_video(share_link: str, output_dir: str = ".",
+                   max_download_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES) -> Path:
     """下载视频到指定目录"""
     processor = DouyinProcessor()
     video_info = processor.parse_share_url(share_link)
-    return processor.download_video(video_info, Path(output_dir))
+    return processor.download_video(
+        video_info,
+        Path(output_dir),
+        max_download_bytes=max_download_bytes,
+    )
 
 
 def extract_text(share_link: str, api_key: Optional[str] = None, output_dir: Optional[str] = None,
@@ -442,6 +564,12 @@ def main():
     parser.add_argument("--api-key", "-k", help="硅基流动 API 密钥 (也可通过 API_KEY 环境变量设置)")
     parser.add_argument("--save-video", "-v", action="store_true", help="提取文案时同时保存视频")
     parser.add_argument("--quiet", "-q", action="store_true", help="安静模式，减少输出")
+    parser.add_argument(
+        "--max-download-mb",
+        type=int,
+        default=DEFAULT_MAX_DOWNLOAD_BYTES // 1024 // 1024,
+        help="最大视频下载大小（MB，默认 500）",
+    )
 
     args = parser.parse_args()
 
@@ -457,7 +585,11 @@ def main():
             print("=" * 50)
 
         elif args.action == "download":
-            video_path = download_video(args.link, args.output)
+            video_path = download_video(
+                args.link,
+                args.output,
+                max_download_bytes=args.max_download_mb * 1024 * 1024,
+            )
             print(f"\n视频已保存到: {video_path}")
 
         elif args.action == "extract":
