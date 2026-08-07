@@ -13,13 +13,13 @@
 
 使用示例:
   # 获取下载链接 (无需 API 密钥)
-  python douyin_downloader.py --link "抖音分享链接" --action info
+  python3 scripts/douyin_downloader.py --link "抖音分享链接" --action info
 
   # 下载视频
-  python douyin_downloader.py --link "抖音分享链接" --action download --output ./videos
+  python3 scripts/douyin_downloader.py --link "抖音分享链接" --action download --output ./videos
 
   # 提取文案并保存到文件 (需要 API_KEY 环境变量)
-  python douyin_downloader.py --link "抖音分享链接" --action extract --output ./output
+  python3 scripts/douyin_downloader.py --link "抖音分享链接" --action extract --output ./output
 """
 
 import os
@@ -73,15 +73,30 @@ TRANSCRIPTION_TIMEOUT = (10, 300)
 MAX_REDIRECTS = 5
 DEFAULT_MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024
 ALLOWED_DOUYIN_HOST_SUFFIXES = ("douyin.com", "iesdouyin.com")
+ALLOWED_MEDIA_HOST_SUFFIXES = (
+    "snssdk.com",
+    "douyinvod.com",
+    "byteimg.com",
+    "bytecdn.cn",
+    "zjcdn.com",
+    "douyin.com",
+    "iesdouyin.com",
+    "douyinpic.com",
+    "bytedance.com",
+)
+ALLOWED_TRANSCRIPTION_HOST_SUFFIXES = ("api.siliconflow.cn",)
 PROXY_FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 
 def _host_matches(host: str, suffixes: tuple[str, ...]) -> bool:
     return any(host == suffix or host.endswith(f".{suffix}") for suffix in suffixes)
 
 
-def _validate_public_https_url(url: str, allowed_suffixes: Optional[tuple[str, ...]] = None) -> str:
-    """Validate an outbound URL before a request is issued."""
+def _validate_allowed_https_url(url: str, allowed_suffixes: tuple[str, ...],
+                                *, resolve_host: bool = True) -> str:
+    """Require HTTPS and a hostname controlled by an expected provider."""
     parsed = urlparse(url)
     if parsed.scheme != "https" or not parsed.hostname:
         raise ValueError("仅允许有效的 HTTPS 链接")
@@ -89,8 +104,10 @@ def _validate_public_https_url(url: str, allowed_suffixes: Optional[tuple[str, .
         raise ValueError("链接中不允许包含用户名或密码")
 
     host = parsed.hostname.rstrip(".").lower()
-    if allowed_suffixes and not _host_matches(host, allowed_suffixes):
-        raise ValueError(f"仅支持抖音官方分享链接，拒绝域名: {host}")
+    if not _host_matches(host, allowed_suffixes):
+        raise ValueError(f"拒绝未授权的网络域名: {host}")
+    if not resolve_host:
+        return url
 
     try:
         literal_ip = ipaddress.ip_address(host)
@@ -119,12 +136,11 @@ def _validate_public_https_url(url: str, allowed_suffixes: Optional[tuple[str, .
     return url
 
 
-def _safe_get(url: str, *, stream: bool = False,
-              allowed_suffixes: Optional[tuple[str, ...]] = None):
+def _safe_get(url: str, *, allowed_suffixes: tuple[str, ...], stream: bool = False):
     """GET an HTTPS public URL while validating every redirect target."""
     current = url
     for _ in range(MAX_REDIRECTS + 1):
-        _validate_public_https_url(current, allowed_suffixes)
+        _validate_allowed_https_url(current, allowed_suffixes)
         response = requests.get(
             current,
             headers=HEADERS,
@@ -143,12 +159,52 @@ def _safe_get(url: str, *, stream: bool = False,
     raise ValueError(f"重定向次数超过上限 {MAX_REDIRECTS}")
 
 
+def _sanitize_terminal_text(value: str) -> str:
+    """Remove terminal control sequences while preserving ordinary text."""
+    return CONTROL_CHAR_RE.sub("", ANSI_ESCAPE_RE.sub("", str(value))).replace("\r", "")
+
+
+def _sanitize_title(value: str) -> str:
+    """Convert untrusted remote titles to a single printable line."""
+    return re.sub(r"\s+", " ", _sanitize_terminal_text(value)).strip()
+
+
+def _terminal_data_block(value: str) -> str:
+    """Prefix every untrusted line so it cannot imitate program output."""
+    lines = _sanitize_terminal_text(value).splitlines() or [""]
+    return "\n".join(f"| {line}" for line in lines)
+
+
+def _markdown_code_block(value: str) -> str:
+    """Render untrusted text as inert Markdown code with a safe fence length."""
+    text = _sanitize_terminal_text(value)
+    longest = max((len(match) for match in re.findall(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}\n{text}\n{fence}"
+
+
+def _markdown_heading(value: str) -> str:
+    text = _sanitize_terminal_text(value).replace("\r", " ").replace("\n", " ")
+    return re.sub(r"([\\`*_{}\[\]()<>#+.!|-])", r"\\\1", text)
+
+
 class DouyinProcessor:
     """抖音视频处理器"""
 
     def __init__(self, api_key: str = "", api_base_url: Optional[str] = None, model: Optional[str] = None):
         self.api_key = api_key
         self.api_base_url = api_base_url or DEFAULT_API_BASE_URL
+        api_host = urlparse(self.api_base_url).hostname
+        if not api_host:
+            raise ValueError("语音识别 API 地址无效")
+        # A custom endpoint is an explicit Python-API trust decision by the
+        # caller. Pin validation to that exact configured host and continue to
+        # reject redirects, private IPs, and non-HTTPS destinations.
+        self.allowed_transcription_hosts = (
+            (api_host.rstrip(".").lower(),)
+            if api_base_url
+            else ALLOWED_TRANSCRIPTION_HOST_SUFFIXES
+        )
         self.model = model or DEFAULT_MODEL
         self.temp_dir = Path(tempfile.mkdtemp())
 
@@ -208,11 +264,12 @@ class DouyinProcessor:
 
         # 获取视频信息
         video_url = data["video"]["play_addr"]["url_list"][0].replace("playwm", "play")
-        _validate_public_https_url(video_url)
-        desc = data.get("desc", "").strip() or f"douyin_{video_id}"
-
-        # 替换文件名中的非法字符
-        desc = re.sub(r'[\\/:*?"<>|]', '_', desc)[:180]
+        _validate_allowed_https_url(
+            video_url,
+            ALLOWED_MEDIA_HOST_SUFFIXES,
+            resolve_host=False,
+        )
+        desc = _sanitize_title(data.get("desc", "")) or f"douyin_{video_id}"
 
         return {
             "url": video_url,
@@ -236,14 +293,20 @@ class DouyinProcessor:
         filename = f"{video_id}.mp4"
         filepath = output_dir / filename
         partial_path = filepath.with_suffix(".mp4.part")
+        partial_path.unlink(missing_ok=True)
 
         if show_progress:
-            print(f"正在下载视频: {video_info['title']}")
+            print(f"正在下载视频: {_sanitize_title(video_info['title'])}")
 
         if max_download_bytes <= 0:
             raise ValueError("下载大小上限必须大于 0")
-        response = _safe_get(video_info['url'], stream=True)
+        response = None
         try:
+            response = _safe_get(
+                video_info['url'],
+                stream=True,
+                allowed_suffixes=ALLOWED_MEDIA_HOST_SUFFIXES,
+            )
             response.raise_for_status()
             total_size = int(response.headers.get('content-length', 0))
             if total_size > max_download_bytes:
@@ -253,7 +316,6 @@ class DouyinProcessor:
                 )
 
             downloaded = 0
-            partial_path.unlink(missing_ok=True)
             try:
                 with open(partial_path, 'wb') as f:
                     for chunk in response.iter_content(chunk_size=1024 * 1024):
@@ -269,11 +331,12 @@ class DouyinProcessor:
                             progress = downloaded / total_size * 100
                             print(f"\r下载进度: {progress:.1f}%", end="", flush=True)
                 partial_path.replace(filepath)
-            except Exception:
+            except BaseException:
                 partial_path.unlink(missing_ok=True)
                 raise
         finally:
-            response.close()
+            if response is not None:
+                response.close()
 
         if show_progress:
             print(f"\n视频下载完成: {filepath}")
@@ -369,20 +432,28 @@ class DouyinProcessor:
         }
 
         try:
-            _validate_public_https_url(self.api_base_url)
+            _validate_allowed_https_url(
+                self.api_base_url,
+                self.allowed_transcription_hosts,
+            )
             response = requests.post(
                 self.api_base_url,
                 files=files,
                 headers=headers,
                 timeout=TRANSCRIPTION_TIMEOUT,
+                allow_redirects=False,
             )
-            response.raise_for_status()
+            try:
+                if response.is_redirect or response.is_permanent_redirect:
+                    raise ValueError("语音识别服务不允许重定向")
+                response.raise_for_status()
 
-            result = response.json()
-            if 'text' in result:
-                return result['text']
-            else:
-                return response.text
+                result = response.json()
+                if 'text' in result:
+                    return _sanitize_terminal_text(result['text'])
+                return _sanitize_terminal_text(response.text)
+            finally:
+                response.close()
 
         except Exception as e:
             raise Exception(f"提取文字时出错: {str(e)}")
@@ -463,7 +534,8 @@ def download_video(share_link: str, output_dir: str = ".",
 
 
 def extract_text(share_link: str, api_key: Optional[str] = None, output_dir: Optional[str] = None,
-                 save_video: bool = False, show_progress: bool = True) -> dict:
+                 save_video: bool = False, show_progress: bool = True,
+                 max_download_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES) -> dict:
     """
     从视频中提取文案并保存到文件
 
@@ -482,7 +554,11 @@ def extract_text(share_link: str, api_key: Optional[str] = None, output_dir: Opt
 
     if show_progress:
         print("正在下载视频...")
-    video_path = processor.download_video(video_info, show_progress=show_progress)
+    video_path = processor.download_video(
+        video_info,
+        show_progress=show_progress,
+        max_download_bytes=max_download_bytes,
+    )
 
     if show_progress:
         print("正在提取音频...")
@@ -507,7 +583,7 @@ def extract_text(share_link: str, api_key: Optional[str] = None, output_dir: Opt
         # 保存文案为 Markdown 格式
         transcript_path = video_folder / "transcript.md"
         with open(transcript_path, 'w', encoding='utf-8') as f:
-            f.write(f"# {video_info['title']}\n\n")
+            f.write(f"# {_markdown_heading(video_info['title'])}\n\n")
             f.write(f"| 属性 | 值 |\n")
             f.write(f"|------|----|\n")
             f.write(f"| 视频ID | `{video_info['video_id']}` |\n")
@@ -515,7 +591,7 @@ def extract_text(share_link: str, api_key: Optional[str] = None, output_dir: Opt
             f.write(f"| 下载链接 | [点击下载]({video_info['url']}) |\n\n")
             f.write(f"---\n\n")
             f.write(f"## 文案内容\n\n")
-            f.write(text_content)
+            f.write(_markdown_code_block(text_content))
 
         result["output_path"] = str(video_folder)
 
@@ -544,16 +620,16 @@ def main():
         epilog="""
 示例:
   # 获取视频信息和下载链接
-  python douyin_downloader.py --link "抖音分享链接" --action info
+  python3 scripts/douyin_downloader.py --link "抖音分享链接" --action info
 
   # 下载视频
-  python douyin_downloader.py --link "抖音分享链接" --action download --output ./videos
+  python3 scripts/douyin_downloader.py --link "抖音分享链接" --action download --output ./videos
 
   # 提取文案并保存到文件 (需要设置 API_KEY 环境变量)
-  python douyin_downloader.py --link "抖音分享链接" --action extract --output ./output
+  python3 scripts/douyin_downloader.py --link "抖音分享链接" --action extract --output ./output
 
   # 提取文案并同时保存视频
-  python douyin_downloader.py --link "抖音分享链接" --action extract --output ./output --save-video
+  python3 scripts/douyin_downloader.py --link "抖音分享链接" --action extract --output ./output --save-video
         """
     )
 
@@ -580,7 +656,7 @@ def main():
             print("视频信息:")
             print("=" * 50)
             print(f"视频ID: {info['video_id']}")
-            print(f"标题: {info['title']}")
+            print(f"标题: {_sanitize_title(info['title'])}")
             print(f"下载链接: {info['url']}")
             print("=" * 50)
 
@@ -598,7 +674,8 @@ def main():
                 args.api_key,
                 output_dir=args.output,
                 save_video=args.save_video,
-                show_progress=not args.quiet
+                show_progress=not args.quiet,
+                max_download_bytes=args.max_download_mb * 1024 * 1024,
             )
 
             if not args.quiet:
@@ -606,12 +683,14 @@ def main():
                 print("提取完成!")
                 print("=" * 50)
                 print(f"视频ID: {result['video_info']['video_id']}")
-                print(f"标题: {result['video_info']['title']}")
+                print(f"标题: {_sanitize_terminal_text(result['video_info']['title'])}")
                 if result['output_path']:
                     print(f"保存位置: {result['output_path']}")
                 print("=" * 50)
                 print("\n文案内容:\n")
-                print(result['text'][:500] + "..." if len(result['text']) > 500 else result['text'])
+                safe_text = _sanitize_terminal_text(result['text'])
+                preview = safe_text[:500] + "..." if len(safe_text) > 500 else safe_text
+                print(_terminal_data_block(preview))
                 print("\n" + "=" * 50)
 
     except Exception as e:
